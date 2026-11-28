@@ -133,6 +133,11 @@ def _attribute_transfer(metrics: dict[str, float]) -> None:
         add_refit_duration("wire_transfer", metrics["wire_s"])
     if "reconstruct_s" in metrics:
         add_refit_duration("receive_sync", metrics["reconstruct_s"])
+    if "h2d_s" in metrics:
+        add_refit_duration(
+            "receive_sync", metrics["h2d_s"],
+            metadata={"host_to_device_bytes": metrics.get("h2d_bytes", 0)},
+        )
 
 
 __all__ = ["LoadTimeTensorNixlUpdateMethod"]

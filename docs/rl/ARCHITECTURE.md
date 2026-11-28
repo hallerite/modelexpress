@@ -870,7 +870,8 @@ Megatron and FSDP use this shared lifecycle.
 
 `modelexpress_rl/inference/trainer_plan.py` owns trainer-plan compilation and
 validation. `inference/nixl_staged_transfer.py` owns trainer source staging buffers,
-physical transport and verification. Direct generator-peer reads
+physical transport and verification; `inference/host_arena.py` places and pins
+its host staging arena. Direct generator-peer reads
 and donor lease cleanup belong to `inference/methods/runtime_tensor.py`. The
 vLLM-specific
 `installer.py` captures trainer load-time geometry through layerwise reload and
@@ -1396,6 +1397,24 @@ hardware and the relative transfer and installation times; it does not guarantee
 that the copy is hidden. Host arenas are an option for VRAM-constrained
 deployments. Changing either option between updates is a workspace switch (see
 below).
+
+`staging_host_bytes` adds a host tier to CUDA arenas: one pinned host arena that
+holds every batch of a version. `stage_weight()` then posts and awaits every
+READ into it, while the engine serves, and `apply_weight()` only copies each
+batch from host memory into a device arena on its own stream, the next batch's
+copy overlapping the current batch's installation. The pause costs the
+host-to-device copy and the installation, not the wire time, which stays
+outside it however many generators share a trainer's network. The device
+arenas are the same as without it. The arena is placed on the GPU's NUMA node,
+registered with NIXL as one region, and page-locked in the background from
+client initialization on, in pieces that keep each CUDA driver lock short; the
+first `stage_weight()` waits for it. A version larger than the arena fails
+before any READ, and pinning fails if fewer than
+`MX_HOST_STAGING_MIN_AVAILABLE_BYTES` would stay available on the host. Bytes no
+READ writes are zeroed before each stage, as a freshly zeroed arena would hold.
+Reads into host memory leave UCX to choose each rank's rails without regard to
+its GPU, so the ranks of a host can converge on a few NICs; set
+`MX_RDMA_NIC_PIN=auto` with host staging to spread them one rail per GPU.
 
 Any failure requires keeping the deployment paused and restarting its engines.
 Some modules may already contain the new version, so a failed operation cannot

@@ -1000,6 +1000,7 @@ class NixlTransferManager:
         handles: list,
         timeout_seconds: float | None,
         label: str,
+        poll_interval_s: float = 0.001,
     ) -> None:
         """Poll several NIXL handles until all complete or one fails.
 
@@ -1041,7 +1042,7 @@ class NixlTransferManager:
                     raise RuntimeError(f"{label} failed with status {status}")
                 still_pending.append(handle)
             if len(still_pending) == len(pending):
-                time.sleep(0.001)
+                time.sleep(poll_interval_s)
             pending = still_pending
         # Only once the whole set has completed, and only if there was a set. Nothing
         # is proven by waiting on no handles, and clearing per handle would let a
@@ -1598,6 +1599,7 @@ class NixlTransferManager:
         self,
         posted: list,
         timeout_seconds: float | None = None,
+        poll_interval_s: float = 0.001,
     ) -> tuple[int, int, float]:
         """Wait for posted READ batches to complete, then release every handle.
 
@@ -1616,6 +1618,7 @@ class NixlTransferManager:
                 [p.handle for p in batches],
                 timeout_seconds,
                 "NIXL reshard READ batch",
+                poll_interval_s,
             )
         finally:
             for batch in batches:

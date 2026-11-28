@@ -44,9 +44,11 @@ from modelexpress_rl.refit.reshard.transport import ReadDescriptor
 from modelexpress_rl.refit.reshard.transport.nixl import NixlReshardTransport
 from modelexpress_rl.refit.reshard.types import (
     CaptureResult,
+    IncompleteRefit,
 )
 from modelexpress_rl.refit.reshard.verify import shard_region, tensor_digest
 
+from modelexpress_rl.inference.host_arena import HostArena
 from modelexpress_rl.inference.plan import SourceReplayBatch, TrainerSourceSnapshot
 
 from ..train.manifest import ShardChecksumKey
@@ -167,10 +169,28 @@ class _PreparedBoundedTransfer:
     checksums: Mapping[ShardChecksumKey, str] = field(default_factory=dict)
     descriptors: tuple[tuple[ReadDescriptor, ...], ...] = ()
     descriptors_reused: tuple[bool, ...] = ()
+    # Each batch's offset in the host arena when host staging reads every
+    # batch before installation.
+    host_offsets: tuple[int, ...] = ()
 
     @property
     def replay_id(self):
         return self.batches[0].transfer_plan.replay_id
+
+
+_HOST_BATCH_ALIGNMENT = 4096
+# Host staging reads take seconds beside a serving engine, so their completion
+# is polled at a granularity that costs the stage little and the engine nothing.
+_HOST_STAGE_POLL_S = 0.02
+
+
+def _host_layout(batches: tuple[TransferBatch, ...]) -> tuple[tuple[int, ...], int]:
+    """Every batch's offset in one host arena, and the arena bytes they need."""
+    offsets, offset = [], 0
+    for batch in batches:
+        offsets.append(offset)
+        offset += -(-batch.nbytes // _HOST_BATCH_ALIGNMENT) * _HOST_BATCH_ALIGNMENT
+    return tuple(offsets), offset
 
 
 def _required_agent_metadata(
@@ -223,6 +243,16 @@ class _NixlStagedTransfer:
     installer. Keep receive storage alive until its registrations are torn down.
     """
 
+    # Host staging (staging_host_bytes): one pinned host arena receives every
+    # batch while the engine serves; installation copies batches into the
+    # device arenas. Class defaults leave it off.
+    _host_arena: HostArena | None = None
+    _host_registration: Any = None
+    _host_prefetched: _PreparedBoundedTransfer | None = None
+    _host_pinning: threading.Thread | None = None
+    _host_pin_error: BaseException | None = None
+    _copy_stream: torch.cuda.Stream | None = None
+
     def __init__(
         self,
         *,
@@ -242,6 +272,12 @@ class _NixlStagedTransfer:
                 raise ValueError(
                     f"staging_device {streaming.staging_device!r} does not match "
                     f"the engine device {device}"
+                )
+            if streaming.staging_host_bytes is not None and (
+                device.type != "cuda" or streaming.staging_device == "cpu"
+            ):
+                raise ValueError(
+                    "host staging copies into CUDA staging arenas on a CUDA engine"
                 )
         if not callable(capture_layout):
             raise TypeError("capture_layout must be callable")
@@ -287,10 +323,54 @@ class _NixlStagedTransfer:
             rl_envs.MX_REFIT_DEBUG_VALIDATE_GENERATOR_LAYOUT
         )
         self._plan_compile_lock = threading.Lock()
+        if streaming is not None and streaming.staging_host_bytes is not None:
+            try:
+                self._host_arena = HostArena(streaming.staging_host_bytes, device_id)
+            except BaseException:
+                self._manager.shutdown()
+                raise
+            # Pinning a version-sized arena takes seconds per tens of
+            # gigabytes. It starts now, beside the serving engine, so that it
+            # neither stalls the engine nor lands in an update's pause.
+            self._host_pinning = threading.Thread(
+                target=self._pin_host_arena, name="mx-host-arena-pin", daemon=True
+            )
+            self._host_pinning.start()
 
     @property
     def bounded_staging(self) -> bool:
         return self._streaming is not None
+
+    def _pin_host_arena(self) -> None:
+        try:
+            self._host_arena.pin()
+            self._host_registration = self._manager.register_dram_buffer(
+                self._host_arena.tensor
+            )
+        except BaseException as error:
+            logger.error("pinning the host staging arena failed", exc_info=True)
+            self._host_pin_error = error
+
+    def _await_host_arena(self) -> None:
+        """Wait for the startup pin; a failed pin fails every host-staged update."""
+        pinning, self._host_pinning = self._host_pinning, None
+        if pinning is not None:
+            pinning.join()
+        if self._host_pin_error is not None:
+            raise RuntimeError(
+                "the host staging arena could not be pinned"
+            ) from self._host_pin_error
+
+    def _free_host_arena(self) -> None:
+        pinning, self._host_pinning = self._host_pinning, None
+        if pinning is not None:
+            pinning.join()
+        registration, self._host_registration = self._host_registration, None
+        if registration is not None:
+            self._manager.deregister_memory(registration)
+        arena, self._host_arena = self._host_arena, None
+        if arena is not None:
+            arena.release()
 
     @property
     def _backend(self) -> AcceleratorBackend | None:
@@ -317,11 +397,17 @@ class _NixlStagedTransfer:
 
     def _invalidate_cached_transfer(self) -> None:
         self._transport = None
+        self._host_prefetched = None
 
     def _release_staging_registrations(self) -> None:
         self._invalidate_descriptors()
         registrations, self._staging_registrations = self._staging_registrations, []
         for registration in registrations:
+            self._manager.deregister_memory(registration)
+        # The pinned host arena outlives its NIXL registration, so a new agent
+        # re-registers it without pinning it again.
+        registration, self._host_registration = self._host_registration, None
+        if registration is not None:
             self._manager.deregister_memory(registration)
 
     def _allocate_arena(self, nbytes: int) -> torch.Tensor:
@@ -338,6 +424,9 @@ class _NixlStagedTransfer:
         """Discard released or failed preparation after disconnecting its agent."""
         self._invalidate_cached_transfer()
         self._synchronize()
+        if self._host_pinning is not None:
+            self._host_pinning.join()
+            self._host_pinning = None
         self._release_staging_registrations()
         self._manager.shutdown()
         self._active = None
@@ -400,7 +489,7 @@ class _NixlStagedTransfer:
         try:
             resolved = binding.resolved
             slots_by_agent = {agent: slot for slot, agent in binding.agents_by_slot.items()}
-            return TrainerTransferPlan.compile(
+            compiled = TrainerTransferPlan.compile(
                 mesh_identity=trainer.mesh_identity,
                 capture=capture,
                 parameter_layout=parameter_layout,
@@ -413,6 +502,16 @@ class _NixlStagedTransfer:
                 metrics=metrics,
                 verify_full_sources=rl_envs.MX_RESHARD_PUBLISH_DIGEST,
             )
+            if self._host_arena is not None:
+                needed = _host_layout(compiled.batches)[1]
+                if needed > self._host_arena.nbytes:
+                    raise IncompleteRefit(
+                        f"host staging needs {needed} bytes for "
+                        f"{len(compiled.batches)} batches, staging_host_bytes="
+                        f"{self._host_arena.nbytes}; raise staging_host_bytes"
+                    )
+                metrics["host_staging_bytes"] = needed
+            return compiled
         finally:
             self._plan_compile_lock.release()
 
@@ -477,6 +576,8 @@ class _NixlStagedTransfer:
         streaming = self._streaming
         if checksums is None:
             checksums = {}
+        if self._host_arena is not None:
+            self._await_host_arena()
         self._retire_previous_mesh(trainer_snapshot)
         with self._preparing():
             previous = self._weight_update_plan
@@ -545,6 +646,8 @@ class _NixlStagedTransfer:
             self._binding = source_binding
             self._transport = transport
             self._active = prepared
+            if self._host_arena is not None:
+                self._prefetch(prepared)
             return prepared
 
     def _prepare_transport(self, cached, source_binding, metrics):
@@ -560,7 +663,8 @@ class _NixlStagedTransfer:
             resolved,
             required_metadata,
             host_staging=(
-                streaming is not None and streaming.staging_device == "cpu"
+                streaming is not None
+                and (streaming.staging_device == "cpu" or self._host_arena is not None)
             ),
             recreate_workspace=(
                 bool(cached.batches) and bool(self._staging_arenas)
@@ -622,6 +726,9 @@ class _NixlStagedTransfer:
         compiled = cached
         workers = {shard.source_slot_id: shard.worker_id
                    for shard in trainer.shards}
+        host_offsets = (
+            _host_layout(compiled.batches)[0] if self._host_arena is not None else ()
+        )
         descriptors = []
         reused = []
         for index, batch in enumerate(compiled.batches):
@@ -629,9 +736,12 @@ class _NixlStagedTransfer:
             if reusable:
                 reads, hit = cache.last_descriptors, True
             else:
-                full = self._carve_bounded(
-                    batch, self._staging_arenas[index % len(self._staging_arenas)]
-                )
+                if host_offsets:
+                    offset = host_offsets[index]
+                    region = self._host_arena.tensor[offset : offset + batch.nbytes]
+                else:
+                    region = self._staging_arenas[index % len(self._staging_arenas)]
+                full = self._carve_bounded(batch, region)
                 reads, hit = cache.bind(
                     workers,
                     source_binding.resolve,
@@ -644,7 +754,7 @@ class _NixlStagedTransfer:
         metrics["replay_scratch_peak_bytes"] = compiled.replay_scratch_peak_bytes
         return _PreparedBoundedTransfer(
             compiled.batches, source_binding.resolved.sources, transport, source_binding,
-            metrics, checksums, tuple(descriptors), tuple(reused),
+            metrics, checksums, tuple(descriptors), tuple(reused), host_offsets,
         )
 
     def _prepare_arenas(
@@ -654,6 +764,11 @@ class _NixlStagedTransfer:
         streaming = cast(StreamingSettings, self._streaming)
         staging_device = streaming.staging_device
         staging_buffers = streaming.staging_buffers
+        if self._host_arena is not None and self._host_registration is None:
+            self._native_setup_started = True
+            self._host_registration = self._manager.register_dram_buffer(
+                self._host_arena.tensor
+            )
         if not self._staging_arenas:
             self._staging_device = (
                 torch.device("cpu") if staging_device == "cpu" else self._device
@@ -662,6 +777,9 @@ class _NixlStagedTransfer:
                 arena = self._allocate_arena(arena_bytes)
                 # Retain storage before registration so failed setup can be cleaned up.
                 self._staging_arenas.append(arena)
+                if self._host_arena is not None:
+                    # Filled by host-to-device copies, never by the NIC.
+                    continue
                 self._native_setup_started = True
                 if staging_device == "cpu":
                     self._staging_registrations.append(
@@ -703,6 +821,168 @@ class _NixlStagedTransfer:
         posted = prepared.transport.post_reads(list(chunk.descriptors))
         return chunk, full, posted, started
 
+    def _host_gaps(self, prepared: _PreparedBoundedTransfer) -> list[tuple[int, int]]:
+        """Host arena byte ranges inside batches that no READ writes."""
+        base = self._host_arena.tensor.data_ptr()
+        gaps = []
+        for index, batch in enumerate(prepared.batches):
+            start = prepared.host_offsets[index]
+            end = start + batch.nbytes
+            cursor = start
+            for first, last in sorted(
+                (read.dst_addr - base, read.dst_addr - base + read.nbytes)
+                for read in prepared.descriptors[index]
+            ):
+                if first < start or last > end:
+                    raise RuntimeError("a READ lands outside its host staging batch")
+                if first > cursor:
+                    gaps.append((cursor, first))
+                cursor = max(cursor, last)
+            if cursor < end:
+                gaps.append((cursor, end))
+        return gaps
+
+    def _prefetch(self, prepared: _PreparedBoundedTransfer) -> None:
+        """Read every batch into the host arena; installation then only copies."""
+        host = self._host_arena.tensor
+        started = time.perf_counter()
+        # Captured loaders may leave padding untouched, so bytes no READ
+        # writes must hold the zeros of a fresh load layout. Zeroing only those
+        # is equivalent to zero-filling every batch before the NIC writes it.
+        gaps = self._host_gaps(prepared)
+        for first, last in gaps:
+            host[first:last].zero_()
+        zero_seconds = time.perf_counter() - started
+        reads = [read for batch in prepared.descriptors for read in batch]
+        segments = len(reads)
+        wire_bytes = sum(read.nbytes for read in reads)
+        # An unfinished READ may still write the arena; only cycling the agent
+        # stops it, so a failure from here on resets the workspace.
+        self._native_setup_started = True
+        wire_started = time.perf_counter()
+        posted = prepared.transport.post_reads(reads)
+        # The engine serves meanwhile; a coarse poll leaves it the GIL.
+        prepared.transport.await_reads(posted, poll_interval_s=_HOST_STAGE_POLL_S)
+        wire_seconds = time.perf_counter() - wire_started
+        throughput.warn_if_below_floor(
+            wire_bytes=wire_bytes, wire_seconds=wire_seconds, log=logger,
+            context={"device_id": self._device_id, "phase": "host_stage"},
+        )
+        prepared.metrics.update(
+            wire_s=wire_seconds,
+            host_stage_bytes=wire_bytes,
+            host_stage_segments=segments,
+            host_zero_s=zero_seconds,
+            host_zero_bytes=sum(last - first for first, last in gaps),
+        )
+        logger.info(
+            "[TIMING] host staged %.3f GB in %d descriptors: wire=%.3fs zero=%.3fs",
+            wire_bytes / 1e9, segments, wire_seconds, zero_seconds,
+        )
+        self._host_prefetched = prepared
+
+    def _copy_to_device(self, prepared: _PreparedBoundedTransfer, index: int):
+        """Start copying one host-staged batch into its device arena."""
+        batch = prepared.batches[index]
+        offset = prepared.host_offsets[index]
+        source = self._host_arena.tensor[offset : offset + batch.nbytes]
+        arena = self._staging_arenas[index % len(self._staging_arenas)]
+        target = arena[: batch.nbytes]
+        if target.device.type != "cuda":
+            target.copy_(source)
+            return None
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream(device=self._device)
+        stream = self._copy_stream
+        started = torch.cuda.Event(enable_timing=True)
+        copied = torch.cuda.Event(enable_timing=True)
+        # Ordered after everything already queued on the installing stream,
+        # including the install that last read this arena.
+        stream.wait_stream(torch.cuda.current_stream(self._device))
+        with torch.cuda.stream(stream):
+            started.record(stream)
+            # A copy may not span two separately pinned pieces of the arena.
+            for first, last in self._host_arena.pieces(offset, batch.nbytes):
+                target[first - offset : last - offset].copy_(
+                    source[first - offset : last - offset], non_blocking=True
+                )
+            copied.record(stream)
+        return started, copied
+
+    def _iter_host_staged(
+        self, prepared: _PreparedBoundedTransfer, metrics: dict[str, Any]
+    ) -> Iterator[SourceReplayBatch]:
+        """Copy host-staged batches to the device and yield them for installation.
+
+        Every byte was read while the engine served, so the only transfer left
+        is host to device. With two arenas batch ``i + 1`` copies while batch
+        ``i`` installs; the stream owner fences each install before advancing.
+        """
+        if self._host_prefetched is not prepared:
+            raise RuntimeError("host-staged transfer was not read into host memory")
+        arenas = self._staging_arenas
+        batches = prepared.batches
+        metrics.update(
+            staging_peak_bytes=sum(a.numel() for a in arenas),
+            staging_buffers=len(arenas),
+            batches=len(batches),
+            replay_scratch_peak_bytes=prepared.metrics.get("replay_scratch_peak_bytes", 0),
+            descriptor_cache_hits=sum(prepared.descriptors_reused),
+            descriptor_cache_misses=len(batches) - sum(prepared.descriptors_reused),
+            descriptor_builds=prepared.metrics.get("descriptor_builds", 0),
+        )
+        copies: list = [None] * len(batches)
+        completed = False
+        try:
+            copies[0] = self._copy_to_device(prepared, 0)
+            for index, batch in enumerate(batches):
+                if len(arenas) == 1 and index > 0:
+                    # The owner fenced the previous install, which read the arena.
+                    copies[index] = self._copy_to_device(prepared, index)
+                if copies[index] is not None:
+                    torch.cuda.current_stream(self._device).wait_event(copies[index][1])
+                self._full_buffers = self._carve_bounded(batch, arenas[index % len(arenas)])
+                chunk = _PreparedNixlTransfer(
+                    batch.transfer_plan,
+                    prepared.sources,
+                    prepared.descriptors[index],
+                    prepared.transport,
+                    prepared.source_binding,
+                    checksums=prepared.checksums,
+                )
+                self._active = chunk
+                staged = self._complete_stage(chunk, [], time.perf_counter())
+                for key, value in staged.metrics.items():
+                    if key in ("wire_s", "wire_wait_s"):
+                        continue
+                    metrics[key] = (
+                        max(metrics.get(key, 0), value) if key.endswith("_peak_bytes")
+                        else metrics.get(key, 0) + value
+                    )
+                if len(arenas) > 1 and index + 1 < len(batches):
+                    # The other arena's install was fenced one batch ago.
+                    copies[index + 1] = self._copy_to_device(prepared, index + 1)
+                yield staged.tensors
+            completed = True
+            metrics["h2d_bytes"] = sum(batch.nbytes for batch in batches)
+            if copies[0] is not None:
+                self._copy_stream.synchronize()
+                # GPU time of the copies alone; the stream owner reports installs.
+                metrics["h2d_s"] = sum(
+                    first.elapsed_time(last) for first, last in copies
+                ) / 1e3
+                logger.info(
+                    "[TIMING] host to device: %.3f GB in %d batches, copies %.3fs",
+                    metrics["h2d_bytes"] / 1e9, len(batches), metrics["h2d_s"],
+                )
+        finally:
+            if not completed:
+                self._invalidate_cached_transfer()
+                if self._copy_stream is not None:
+                    # A copy into an arena may still be running.
+                    self._copy_stream.synchronize()
+            self._active = prepared
+
     def iter_bounded(
         self, prepared: _PreparedBoundedTransfer, metrics: dict[str, Any]
     ) -> Iterator[SourceReplayBatch]:
@@ -713,10 +993,14 @@ class _NixlStagedTransfer:
         enabled. With two arenas the READ for batch ``i + 1`` is posted into the
         other arena before batch ``i`` is yielded, allowing asynchronous READs
         to overlap the caller's commit. An arena is only reposted after the
-        commit that read from it has been synchronized.
+        commit that read from it has been synchronized. With host staging the
+        reads completed in ``prepare`` and batches are copied from host memory.
         """
         if self._closed or prepared is not self._active:
             raise RuntimeError("bounded NIXL transfer is no longer active")
+        if self._host_arena is not None:
+            yield from self._iter_host_staged(prepared, metrics)
+            return
         arenas = self._staging_arenas
         assert arenas
         metrics["staging_peak_bytes"] = sum(a.numel() for a in arenas)
@@ -920,6 +1204,7 @@ class _NixlStagedTransfer:
         self._invalidate_descriptors()
         self._weight_update_plan = None
         self._closed = True
+        self._free_host_arena()
         self._release_staging_registrations()
         self._manager.shutdown()
         self._active = None

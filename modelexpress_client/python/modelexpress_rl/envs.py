@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     MX_REFIT_STAGE_PROCESS_TIMEOUT_SECONDS: float
     MX_REFIT_STAGE_PROCESS_START_TIMEOUT_SECONDS: float
     MX_REFIT_STAGE_PROCESS_CLOSE_GRACE_SECONDS: float
+    MX_HOST_STAGING_MIN_AVAILABLE_BYTES: int | None
     MX_REFIT_TIMING: bool
     MX_S3_DOWNLOAD_BACKEND: str
     MX_S3_DOWNLOAD_RANGE_BYTES: int
@@ -309,6 +310,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # deadline.
     "MX_REFIT_STAGE_PROCESS_CLOSE_GRACE_SECONDS": lambda: non_negative_float_env(
         "MX_REFIT_STAGE_PROCESS_CLOSE_GRACE_SECONDS", 2.0
+    ),
+    # ── Host staging (staging_host_bytes) ──
+    # Host memory that must stay available once a host staging arena is
+    # pinned; pinned pages cannot be reclaimed. Unset keeps a tenth of the
+    # host's memory available.
+    "MX_HOST_STAGING_MIN_AVAILABLE_BYTES": lambda: (
+        None
+        if os.environ.get("MX_HOST_STAGING_MIN_AVAILABLE_BYTES") is None
+        else require_non_negative_int(
+            int(os.environ["MX_HOST_STAGING_MIN_AVAILABLE_BYTES"]),
+            "MX_HOST_STAGING_MIN_AVAILABLE_BYTES",
+        )
     ),
     # One normalized timing record per generator refit. On by default: the
     # durations are already being measured on the staging path, so recording

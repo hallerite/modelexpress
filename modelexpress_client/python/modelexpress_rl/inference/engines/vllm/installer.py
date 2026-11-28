@@ -723,6 +723,9 @@ class _VllmInstaller(EngineInstaller):
         """Replay source writes into engine storage before arena reuse."""
         metrics = prepared.transfer_metrics
         load_s = 0.0
+        # GPU time of each batch's install, apart from waiting for its bytes.
+        timed = self._device.type == "cuda" and torch.cuda.is_available()
+        install_events = []
         live_storages = {
             tensor.untyped_storage().data_ptr()
             for tensor in (*self._model.parameters(), *self._model.buffers())
@@ -747,7 +750,14 @@ class _VllmInstaller(EngineInstaller):
                 }
                 if (received_storages & live_storages) - {0}:
                     raise IncompleteRefit("received streaming tensor aliases live storage")
+                if timed:
+                    events = (torch.cuda.Event(enable_timing=True),
+                              torch.cuda.Event(enable_timing=True))
+                    events[0].record()
                 execution.apply(tensors)
+                if timed:
+                    events[1].record()
+                    install_events.append(events)
 
             prepared.apply(install_batch)
             execution.finish()
@@ -760,6 +770,12 @@ class _VllmInstaller(EngineInstaller):
             reload_s = time.perf_counter() - reload_started - load_s
 
         metrics["reload_s"] = reload_s
+        if install_events:
+            # Recorded in order on one stream and fenced by the stream owner.
+            install_events[-1][1].synchronize()
+            metrics["install_gpu_s"] = sum(
+                first.elapsed_time(last) for first, last in install_events
+            ) / 1e3
 
     def install_runtime_tensors(self, tensors: dict[str, torch.Tensor]) -> None:
         """Finish a direct peer transfer into existing graph-bound storage."""

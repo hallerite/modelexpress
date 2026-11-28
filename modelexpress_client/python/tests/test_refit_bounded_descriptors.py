@@ -127,7 +127,7 @@ def harness(monkeypatch, request) -> Iterator[SimpleNamespace]:
             descriptors.clear()
             return [handle]
 
-        def await_reads(self, posted):
+        def await_reads(self, posted, **_kwargs):
             events.append("await")
             if self.fail_wait:
                 raise RuntimeError("wait failed")

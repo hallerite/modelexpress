@@ -155,12 +155,18 @@ class NixlReshardTransport:
             raise
         return posted
 
-    def await_reads(self, posted: list) -> None:
-        """Complete batches returned by :meth:`post_reads` and release them."""
+    def await_reads(self, posted: list, *, poll_interval_s: float | None = None) -> None:
+        """Complete batches returned by :meth:`post_reads` and release them.
+
+        ``poll_interval_s`` overrides how long a sweep that completed nothing
+        sleeps. A caller off the latency path polls less often, sparing the
+        GIL for the threads beside it.
+        """
         if not posted:
             return
+        polling = {} if poll_interval_s is None else {"poll_interval_s": poll_interval_s}
         total_bytes, num_reads, _duration = self._manager.await_read_batches(
-            posted, timeout_seconds=self._timeout
+            posted, timeout_seconds=self._timeout, **polling
         )
         self.bytes_moved += total_bytes
         self.reads_issued += num_reads

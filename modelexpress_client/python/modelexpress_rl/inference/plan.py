@@ -39,6 +39,9 @@ class StreamingSettings:
     # None places arenas on the engine device; otherwise "cpu" or that device's type.
     staging_device: str | None = None
     staging_buffers: int = 1
+    # Pinned host memory that receives a whole version during staging, so
+    # installation only copies host to device through the staging arenas.
+    staging_host_bytes: int | None = None
 
 
 class WeightSource(str, Enum):

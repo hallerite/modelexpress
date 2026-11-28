@@ -75,6 +75,11 @@ class ModelExpressGeneratorConfig:
     # Receive arenas use the engine's device (None, or its type: "cuda" or "xpu")
     # or pinned host memory ("cpu").
     staging_device: Literal["cuda", "xpu", "cpu"] | None = None
+    # Pinned host memory, near the GPU, that receives a whole version while the
+    # engine serves. Installation then only copies it into the CUDA staging
+    # arenas. Requires staging_buffer_bytes and CUDA arenas; it must hold every
+    # batch, and is pinned in the background from client initialization on.
+    staging_host_bytes: int | None = None
     # Canonical object-storage checkpoint settings.
     object_storage: ObjectStorageGeneratorConfig | None = None
     # Version read from the engine's serving-version API after cold start.
@@ -132,6 +137,16 @@ class ModelExpressGeneratorConfig:
         )
         if self.staging_device not in (None, "cuda", "xpu", "cpu"):
             raise ValueError("staging_device must be None, 'cuda', 'xpu', or 'cpu'")
+        if self.staging_host_bytes is not None:
+            if isinstance(self.staging_host_bytes, bool) or not isinstance(
+                self.staging_host_bytes, int
+            ):
+                raise ValueError("staging_host_bytes must be a positive integer")
+            rl_envs.require_positive_int(self.staging_host_bytes, "staging_host_bytes")
+            if self.staging_buffer_bytes is None:
+                raise ValueError("staging_host_bytes requires staging_buffer_bytes")
+            if self.staging_device not in (None, "cuda"):
+                raise ValueError("staging_host_bytes requires CUDA staging arenas")
         if self.source_order is not None:
             if not isinstance(self.source_order, tuple) or not self.source_order:
                 raise ValueError("source_order must be a non-empty tuple")
@@ -349,6 +364,7 @@ class ModelExpressGeneratorClient:
                 max_staging_bytes=config.staging_buffer_bytes * config.staging_buffers_count,
                 staging_device=config.staging_device,
                 staging_buffers=config.staging_buffers_count,
+                staging_host_bytes=config.staging_host_bytes,
             )
         try:
             runtime = initialize_generator_runtime(
@@ -395,9 +411,13 @@ class ModelExpressGeneratorClient:
 
         With ``staging_buffer_bytes`` configured, reserve bounded buffers and
         prepare deferred reads. ``apply_weight`` then pipelines read/install.
-        Otherwise, trainer sources transfer a complete independent staged copy.
+        With ``staging_host_bytes`` as well, the reads complete here, into
+        pinned host memory, and ``apply_weight`` pipelines host-to-device
+        copies with installation. Otherwise, trainer sources transfer a
+        complete independent staged copy.
         Staging prepares an update; it does not guarantee that weight bytes have
-        been transferred. Streaming transfers start during ``apply_weight``.
+        been transferred. Streaming transfers without host staging start during
+        ``apply_weight``.
         With a stage process, the whole staging step runs there, including its
         MX server calls, and never in this process: a version the stage process
         cannot stage raises StageProcessError. The exception is a version whose
